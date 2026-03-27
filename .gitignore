@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+live_unfollow.mitm
+unfollow_extract.json
+unfollow_compare.json
+
+.DS_Store
