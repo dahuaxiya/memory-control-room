@@ -1,5 +1,7 @@
 # Memory Control Room
 
+[中文说明](./README.zh-CN.md)
+
 Local tools collected in one place for:
 
 - visualizing macOS memory pressure and per-process RSS
