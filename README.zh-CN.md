@@ -2,12 +2,11 @@
 
 [English README](./README.md)
 
-这是一个本地工具集合，当前主要包括：
+这是一个本地网站项目，当前主要包括：
 
 - 可视化展示 macOS 内存压力、Swap 和各进程 RSS
 - 在本地仪表盘里手动结束当前用户的进程
 - 手动触发 AI，对当前内存快照做中文解读
-- 保留若干本地实验中使用过的流量分析辅助脚本
 
 ## 启动仪表盘
 
@@ -45,30 +44,6 @@ python3 memory_dashboard_server.py --port 8766
 
 - `memory_dashboard/`
   前端静态资源，包括页面、样式和交互脚本。
-
-- `extract_unfollow.py`
-- `extract_unfollow_compare.py`
-- `outlook_capture.py`
-- `run_batch_cn.py`
-  这些是从原始工作区保留下来的辅助脚本，用于本地实验和数据提取。
-
-- `unfollow_api_doc.md`
-  基于本地抓包整理过的一份脱敏说明文档。
-
-## 出于安全考虑未公开的文件
-
-这个公开仓库**没有包含**原始抓包文件和提取结果，因为其中可能含有敏感字段，例如：
-
-- 会话标识
-- 设备标识
-- 请求签名
-- Token 或其他鉴权上下文
-
-因此以下文件被刻意排除在公开仓库之外：
-
-- `live_unfollow.mitm`
-- `unfollow_extract.json`
-- `unfollow_compare.json`
 
 ## 说明
 
