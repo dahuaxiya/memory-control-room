@@ -3,9 +3,36 @@ const state = {
   snapshot: null,
   timer: null,
   search: "",
-  minimumRssMb: 0,
+  minimumMemoryMb: 0,
   pendingPids: new Set(),
   interpretationPending: false,
+  pieCharts: {
+    rss: null,
+    footprint: null,
+  },
+  pieSlices: {
+    rss: [],
+    footprint: [],
+  },
+  activePieKeys: {
+    rss: null,
+    footprint: null,
+  },
+};
+
+const MAX_PIE_SLICES = 12;
+
+const PIE_METRICS = {
+  rss: {
+    valueKey: "rssBytes",
+    label: "RSS",
+    detailLabel: "Footprint",
+  },
+  footprint: {
+    valueKey: "footprintBytes",
+    label: "Footprint",
+    detailLabel: "RSS",
+  },
 };
 
 const elements = {
@@ -21,17 +48,36 @@ const elements = {
   memoryBar: document.getElementById("memory-bar"),
   memoryLegend: document.getElementById("memory-legend"),
   appGroups: document.getElementById("app-groups"),
-  processPieChart: document.getElementById("process-pie-chart"),
-  processPieLegend: document.getElementById("process-pie-legend"),
-  processPieSummary: document.getElementById("process-pie-summary"),
-  processPieTotal: document.getElementById("process-pie-total"),
+  rssPieCanvas: document.getElementById("rss-pie-canvas"),
+  rssPieLegend: document.getElementById("rss-pie-legend"),
+  rssPieSummary: document.getElementById("rss-pie-summary"),
+  rssPieTotal: document.getElementById("rss-pie-total"),
+  footprintPieCanvas: document.getElementById("footprint-pie-canvas"),
+  footprintPieLegend: document.getElementById("footprint-pie-legend"),
+  footprintPieSummary: document.getElementById("footprint-pie-summary"),
+  footprintPieTotal: document.getElementById("footprint-pie-total"),
   processTableBody: document.getElementById("process-table-body"),
   searchInput: document.getElementById("search-input"),
-  rssFilter: document.getElementById("rss-filter"),
+  memoryFilter: document.getElementById("memory-filter"),
   interpretButton: document.getElementById("interpret-button"),
   interpretMeta: document.getElementById("interpret-meta"),
   interpretationOutput: document.getElementById("interpretation-output"),
   toast: document.getElementById("toast"),
+};
+
+const pieViews = {
+  rss: {
+    canvas: elements.rssPieCanvas,
+    legend: elements.rssPieLegend,
+    summary: elements.rssPieSummary,
+    total: elements.rssPieTotal,
+  },
+  footprint: {
+    canvas: elements.footprintPieCanvas,
+    legend: elements.footprintPieLegend,
+    summary: elements.footprintPieSummary,
+    total: elements.footprintPieTotal,
+  },
 };
 
 function formatBytes(bytes) {
@@ -42,6 +88,13 @@ function formatBytes(bytes) {
   const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const value = bytes / 1024 ** exponent;
   return `${value.toFixed(value >= 10 || exponent === 0 ? 0 : 1)} ${units[exponent]}`;
+}
+
+function formatOptionalBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "n/a";
+  }
+  return formatBytes(bytes);
 }
 
 function formatPercent(value) {
@@ -62,6 +115,150 @@ function processColor(index) {
   const saturation = 68 + (index % 3) * 6;
   const lightness = 56 - (index % 4) * 4;
   return `hsl(${hue}deg ${saturation}% ${lightness}%)`;
+}
+
+function pieSliceKey(process) {
+  return process.pid === null ? "group:other" : `pid:${process.pid}`;
+}
+
+function primaryProcessBytes(process) {
+  return process.footprintBytes || process.rssBytes;
+}
+
+function buildPieSlices(rows, metricKey) {
+  const { valueKey, label } = PIE_METRICS[metricKey];
+  const sortedRows = [...rows].sort(
+    (left, right) =>
+      (right[valueKey] || 0) - (left[valueKey] || 0) ||
+      right.rssBytes - left.rssBytes ||
+      right.pid - left.pid
+  );
+  const totalBytes = sortedRows.reduce((sum, process) => sum + (process[valueKey] || 0), 0);
+  const visible = sortedRows.slice(0, MAX_PIE_SLICES).map((process, index) => ({
+    ...process,
+    sliceKey: pieSliceKey(process),
+    color: processColor(index),
+    metricKey,
+    metricLabel: label,
+    metricBytes: process[valueKey] || 0,
+    otherCount: 0,
+  }));
+
+  if (sortedRows.length > MAX_PIE_SLICES) {
+    const remainder = sortedRows.slice(MAX_PIE_SLICES);
+    visible.push({
+      pid: null,
+      appName: "Other visible processes",
+      ucomm: `${remainder.length} smaller processes`,
+      commandShort: `Grouped for readability from ${remainder.length} smaller visible processes.`,
+      rssBytes: remainder.reduce((sum, process) => sum + process.rssBytes, 0),
+      footprintBytes: remainder.reduce((sum, process) => sum + (process.footprintBytes || 0), 0),
+      sliceKey: "group:other",
+      color: "hsl(218deg 18% 44%)",
+      metricKey,
+      metricLabel: label,
+      metricBytes: remainder.reduce((sum, process) => sum + (process[valueKey] || 0), 0),
+      otherCount: remainder.length,
+    });
+  }
+
+  return {
+    totalBytes,
+    sortedRows,
+    slices: visible.map((slice, index) => ({
+      ...slice,
+      share: totalBytes ? slice.metricBytes / totalBytes : 0,
+      dataIndex: index,
+    })),
+  };
+}
+
+function ensurePieChart(metricKey) {
+  const chart = state.pieCharts[metricKey];
+  const view = pieViews[metricKey];
+  if (chart || !window.echarts || !view.canvas) {
+    return chart;
+  }
+
+  const instance = window.echarts.init(view.canvas, null, { renderer: "canvas" });
+  instance.on("mouseover", (params) => {
+    if (params.componentType !== "series") {
+      return;
+    }
+    setActivePieLegend(metricKey, params.data?.sliceKey ?? null);
+  });
+  instance.on("globalout", () => {
+    setActivePieLegend(metricKey, null);
+  });
+  window.addEventListener("resize", () => {
+    state.pieCharts[metricKey]?.resize();
+  });
+  state.pieCharts[metricKey] = instance;
+  return instance;
+}
+
+function setActivePieLegend(metricKey, sliceKey = null) {
+  state.activePieKeys[metricKey] = sliceKey;
+  for (const item of pieViews[metricKey].legend.querySelectorAll(".process-pie-item")) {
+    item.classList.toggle("is-active", item.dataset.sliceKey === sliceKey);
+  }
+}
+
+function focusPieSlice(metricKey, sliceKey) {
+  const chart = ensurePieChart(metricKey);
+  const slice = state.pieSlices[metricKey].find((item) => item.sliceKey === sliceKey);
+  if (!chart || !slice) {
+    return;
+  }
+  chart.dispatchAction({ type: "highlight", seriesIndex: 0, dataIndex: slice.dataIndex });
+  chart.dispatchAction({ type: "showTip", seriesIndex: 0, dataIndex: slice.dataIndex });
+  setActivePieLegend(metricKey, sliceKey);
+}
+
+function clearPieFocus(metricKey) {
+  const chart = ensurePieChart(metricKey);
+  const active = state.pieSlices[metricKey].find((item) => item.sliceKey === state.activePieKeys[metricKey]);
+  if (chart && active) {
+    chart.dispatchAction({ type: "downplay", seriesIndex: 0, dataIndex: active.dataIndex });
+    chart.dispatchAction({ type: "hideTip" });
+  }
+  setActivePieLegend(metricKey, null);
+}
+
+function bindPieLegendInteractions(metricKey) {
+  for (const item of pieViews[metricKey].legend.querySelectorAll(".process-pie-item")) {
+    item.addEventListener("mouseenter", () => {
+      focusPieSlice(metricKey, item.dataset.sliceKey);
+    });
+    item.addEventListener("mouseleave", () => clearPieFocus(metricKey));
+  }
+}
+
+function pieTooltipFormatter(params) {
+  const slice = params.data;
+  if (!slice) {
+    return "";
+  }
+
+  const lines = [
+    `<div class="echarts-pie-tooltip-title">${escapeHtml(slice.appName)}</div>`,
+  ];
+
+  if (slice.pid !== null) {
+    lines.push(`<div class="echarts-pie-tooltip-meta">pid ${slice.pid} · ${escapeHtml(slice.ucomm)}</div>`);
+  } else {
+    lines.push(`<div class="echarts-pie-tooltip-meta">${escapeHtml(slice.ucomm)}</div>`);
+  }
+
+  lines.push(
+    `<div class="echarts-pie-tooltip-metric">${escapeHtml(slice.metricLabel)} ${formatBytes(slice.metricBytes)} · ${formatPercent(slice.share * 100)}</div>`
+  );
+  lines.push(
+    `<div class="echarts-pie-tooltip-meta">RSS ${formatBytes(slice.rssBytes)} · Footprint ${formatOptionalBytes(slice.footprintBytes)}</div>`
+  );
+  lines.push(`<div class="echarts-pie-tooltip-command">${escapeHtml(slice.commandShort)}</div>`);
+
+  return lines.join("");
 }
 
 function showToast(message, tone = "info") {
@@ -155,6 +352,7 @@ function renderAppGroups(snapshot) {
 
   elements.appGroups.innerHTML = groups
     .map((group) => {
+      const footprintPercent = group.footprintPercent || group.memoryPercent;
       return `
         <article class="app-card">
           <div class="app-card-top">
@@ -162,10 +360,13 @@ function renderAppGroups(snapshot) {
               <div class="app-name">${escapeHtml(group.appName)}</div>
               <div class="app-meta">${group.count} proc · ${group.killableCount} killable · CPU ${formatPercent(group.cpuPercent)}</div>
             </div>
-            <div class="app-name">${formatBytes(group.rssBytes)}</div>
+            <div class="app-value-stack">
+              <div class="app-name">${formatOptionalBytes(group.footprintBytes)}</div>
+              <div class="app-subtitle">RSS ${formatBytes(group.rssBytes)}</div>
+            </div>
           </div>
           <div class="app-bar">
-            <div class="app-bar-fill" style="width:${Math.max(group.memoryPercent, 2)}%"></div>
+            <div class="app-bar-fill" style="width:${Math.max(footprintPercent, 2)}%"></div>
           </div>
         </article>
       `;
@@ -178,76 +379,130 @@ function filteredProcesses(snapshot) {
     const matchesSearch =
       !state.search ||
       `${process.appName} ${process.command}`.toLowerCase().includes(state.search.toLowerCase());
-    const matchesSize = process.rssBytes >= state.minimumRssMb * 1024 * 1024;
+    const matchesSize = primaryProcessBytes(process) >= state.minimumMemoryMb * 1024 * 1024;
     return matchesSearch && matchesSize;
   });
 }
 
-function renderProcessPie(snapshot) {
+function renderMetricPie(metricKey, snapshot) {
+  const chart = ensurePieChart(metricKey);
+  const view = pieViews[metricKey];
   const rows = filteredProcesses(snapshot);
+  const totalNote = metricKey === "footprint" ? " Footprint sums can exceed installed RAM." : "";
+
   if (!rows.length) {
-    elements.processPieChart.style.setProperty(
-      "--chart-fill",
-      "conic-gradient(from -90deg, rgba(255, 255, 255, 0.12) 0deg 360deg)"
-    );
-    elements.processPieTotal.textContent = "0 B";
-    elements.processPieSummary.textContent = "No visible processes match the current filters.";
-    elements.processPieLegend.innerHTML =
+    state.pieSlices[metricKey] = [];
+    chart?.clear();
+    view.total.textContent = "0 B";
+    view.summary.textContent = `No visible processes match the current filters.${totalNote}`;
+    view.legend.innerHTML =
       '<div class="process-pie-empty">Adjust the filters to draw the memory distribution pie.</div>';
     return;
   }
 
-  const totalBytes = rows.reduce((sum, process) => sum + process.rssBytes, 0);
-  let currentAngle = 0;
-  const slices = rows.map((process, index) => {
-    const share = totalBytes ? process.rssBytes / totalBytes : 0;
-    const start = currentAngle;
-    const angle = share * 360;
-    currentAngle += angle;
-    return {
-      ...process,
-      share,
-      color: processColor(index),
-      start,
-      end: currentAngle,
-    };
-  });
+  const { totalBytes, sortedRows, slices } = buildPieSlices(rows, metricKey);
+  if (!totalBytes) {
+    state.pieSlices[metricKey] = [];
+    chart?.clear();
+    view.total.textContent = "0 B";
+    view.summary.textContent = `${PIE_METRICS[metricKey].label} data is unavailable for the current process set.${totalNote}`;
+    view.legend.innerHTML =
+      '<div class="process-pie-empty">No non-zero metric values were returned for the visible processes.</div>';
+    return;
+  }
 
-  const gradient = slices
-    .map((slice) => `${slice.color} ${slice.start}deg ${Math.max(slice.end, slice.start + 0.5)}deg`)
-    .join(", ");
+  state.pieSlices[metricKey] = slices;
+  chart?.setOption(
+    {
+      animationDuration: 260,
+      tooltip: {
+        trigger: "item",
+        borderWidth: 1,
+        borderColor: "rgba(142, 240, 195, 0.2)",
+        backgroundColor: "rgba(6, 16, 25, 0.96)",
+        padding: [12, 14],
+        textStyle: {
+          color: "#edf6ff",
+          fontFamily: '"IBM Plex Sans", "Avenir Next", "Segoe UI", sans-serif',
+          fontSize: 12,
+        },
+        formatter: pieTooltipFormatter,
+      },
+      series: [
+        {
+          type: "pie",
+          radius: ["42%", "78%"],
+          center: ["50%", "50%"],
+          avoidLabelOverlap: true,
+          label: { show: false },
+          labelLine: { show: false },
+          selectedMode: false,
+          itemStyle: {
+            borderColor: "#08101c",
+            borderWidth: 2,
+          },
+          emphasis: {
+            scale: true,
+            scaleSize: 6,
+            itemStyle: {
+              shadowBlur: 18,
+              shadowColor: "rgba(0, 0, 0, 0.32)",
+            },
+          },
+          data: slices.map((slice) => ({
+            ...slice,
+            name: slice.appName,
+            value: slice.metricBytes,
+            itemStyle: { color: slice.color },
+          })),
+        },
+      ],
+    },
+    true
+  );
 
-  elements.processPieChart.style.setProperty("--chart-fill", `conic-gradient(from -90deg, ${gradient})`);
-  elements.processPieTotal.textContent = formatBytes(totalBytes);
-  elements.processPieSummary.textContent =
-    `Showing ${rows.length} visible processes · largest slice ${rows[0].appName} (${formatPercent(
-      rows[0].rssBytes / totalBytes * 100
-    )}).`;
-  elements.processPieLegend.innerHTML = slices
+  view.total.textContent = formatBytes(totalBytes);
+  const baseSummary = sortedRows.length > MAX_PIE_SLICES
+    ? `Showing top ${MAX_PIE_SLICES} processes plus Other · ${sortedRows.length} visible processes total.`
+    : `Showing ${sortedRows.length} visible processes · largest slice ${sortedRows[0].appName} (${formatPercent(
+        slices[0].share * 100
+      )}).`;
+  view.summary.textContent = `${baseSummary}${totalNote}`;
+  view.legend.innerHTML = slices
     .map((slice) => {
+      const secondaryMetric = metricKey === "rss"
+        ? `Footprint ${formatOptionalBytes(slice.footprintBytes)}`
+        : `RSS ${formatBytes(slice.rssBytes)}`;
       return `
-        <article class="process-pie-item">
+        <article class="process-pie-item" data-slice-key="${slice.sliceKey}">
           <span class="process-pie-swatch" style="background:${slice.color}"></span>
           <div>
-            <span class="process-pie-name">${escapeHtml(slice.appName)} · pid ${slice.pid}</span>
-            <span class="process-pie-meta">${escapeHtml(slice.ucomm)}</span>
+            <span class="process-pie-name">${escapeHtml(slice.appName)}${slice.pid === null ? "" : ` · pid ${slice.pid}`}</span>
+            <span class="process-pie-meta">${escapeHtml(slice.ucomm)} · ${escapeHtml(secondaryMetric)}</span>
           </div>
           <div class="process-pie-value">
-            <span class="process-pie-rss">${formatBytes(slice.rssBytes)}</span>
+            <span class="process-pie-rss">${formatBytes(slice.metricBytes)}</span>
             <span class="process-pie-share">${formatPercent(slice.share * 100)}</span>
           </div>
         </article>
       `;
     })
     .join("");
+  bindPieLegendInteractions(metricKey);
+  setActivePieLegend(metricKey, null);
 }
 
 function renderProcesses(snapshot) {
-  const rows = filteredProcesses(snapshot);
+  const rows = [...filteredProcesses(snapshot)].sort(
+    (left, right) =>
+      primaryProcessBytes(right) - primaryProcessBytes(left) ||
+      right.rssBytes - left.rssBytes ||
+      right.pid - left.pid
+  );
   if (!rows.length) {
     elements.processTableBody.innerHTML = `
       <tr>
-        <td colspan="6"><span class="meta-text">No processes match the current filters.</span></td>
+        <td colspan="7"><span class="meta-text">No processes match the current filters.</span></td>
       </tr>
     `;
     return;
@@ -272,6 +527,7 @@ function renderProcesses(snapshot) {
           <td>${process.pid}</td>
           <td>${formatPercent(process.cpuPercent)}</td>
           <td>${formatBytes(process.rssBytes)}</td>
+          <td>${formatOptionalBytes(process.footprintBytes)}</td>
           <td class="command-cell" title="${escapeHtml(process.command)}">${escapeHtml(process.commandShort)}</td>
           <td>
             ${
@@ -373,7 +629,8 @@ function renderSnapshot(snapshot) {
   state.snapshot = snapshot;
   renderOverview(snapshot);
   renderAppGroups(snapshot);
-  renderProcessPie(snapshot);
+  renderMetricPie("rss", snapshot);
+  renderMetricPie("footprint", snapshot);
   renderProcesses(snapshot);
   const updated = new Date(snapshot.generatedAt);
   elements.lastUpdated.textContent = `Last updated ${updated.toLocaleTimeString()}`;
@@ -409,14 +666,16 @@ elements.autoRefreshToggle.addEventListener("change", (event) => {
 elements.searchInput.addEventListener("input", (event) => {
   state.search = event.target.value.trim();
   if (state.snapshot) {
-    renderProcessPie(state.snapshot);
+    renderMetricPie("rss", state.snapshot);
+    renderMetricPie("footprint", state.snapshot);
     renderProcesses(state.snapshot);
   }
 });
-elements.rssFilter.addEventListener("change", (event) => {
-  state.minimumRssMb = Number(event.target.value);
+elements.memoryFilter.addEventListener("change", (event) => {
+  state.minimumMemoryMb = Number(event.target.value);
   if (state.snapshot) {
-    renderProcessPie(state.snapshot);
+    renderMetricPie("rss", state.snapshot);
+    renderMetricPie("footprint", state.snapshot);
     renderProcesses(state.snapshot);
   }
 });

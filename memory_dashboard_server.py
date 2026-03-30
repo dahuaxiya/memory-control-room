@@ -124,6 +124,28 @@ def read_memory_pressure() -> int | None:
     return int(match.group(1)) if match else None
 
 
+def read_footprint_map() -> dict[int, int]:
+    output = run_command("top", "-l", "1", "-stats", "pid,mem", "-o", "mem")
+    values: dict[int, int] = {}
+    header_seen = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.fullmatch(r"PID\s+MEM", stripped):
+            header_seen = True
+            continue
+        if not header_seen:
+            continue
+
+        parts = stripped.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+
+        values[int(parts[0])] = parse_size(parts[1])
+    return values
+
+
 def short_command(command: str, limit: int = 96) -> str:
     if len(command) <= limit:
         return command
@@ -160,6 +182,10 @@ def killability_for(pid: int, command: str) -> tuple[bool, str | None]:
 
 def list_processes() -> list[dict[str, Any]]:
     output = run_command("ps", "-axo", "pid=,ppid=,user=,%cpu=,%mem=,rss=,command=")
+    try:
+        footprint_map = read_footprint_map()
+    except Exception:
+        footprint_map = {}
     processes: list[dict[str, Any]] = []
     for line in output.splitlines():
         parts = line.split(None, 6)
@@ -181,6 +207,7 @@ def list_processes() -> list[dict[str, Any]]:
                 "cpuPercent": float(cpu_text),
                 "memoryPercent": float(mem_text),
                 "rssBytes": rss_kib * 1024,
+                "footprintBytes": footprint_map.get(pid, 0),
                 "ucomm": process_label,
                 "appName": app_name,
                 "command": command,
@@ -199,6 +226,7 @@ def group_processes(processes: list[dict[str, Any]], total_memory_bytes: int) ->
             "appName": "",
             "count": 0,
             "rssBytes": 0,
+            "footprintBytes": 0,
             "cpuPercent": 0.0,
             "killableCount": 0,
             "examplePids": [],
@@ -209,6 +237,7 @@ def group_processes(processes: list[dict[str, Any]], total_memory_bytes: int) ->
         bucket["appName"] = process["appName"]
         bucket["count"] += 1
         bucket["rssBytes"] += process["rssBytes"]
+        bucket["footprintBytes"] += process["footprintBytes"]
         bucket["cpuPercent"] += process["cpuPercent"]
         bucket["killableCount"] += 1 if process["killable"] else 0
         if len(bucket["examplePids"]) < 3:
@@ -219,6 +248,9 @@ def group_processes(processes: list[dict[str, Any]], total_memory_bytes: int) ->
     for group in groups:
         group["memoryPercent"] = (
             round(group["rssBytes"] / total_memory_bytes * 100, 2) if total_memory_bytes else 0.0
+        )
+        group["footprintPercent"] = (
+            round(group["footprintBytes"] / total_memory_bytes * 100, 2) if total_memory_bytes else 0.0
         )
         group["cpuPercent"] = round(group["cpuPercent"], 2)
     return groups
@@ -269,6 +301,7 @@ def build_snapshot() -> dict[str, Any]:
             "currentUser": CURRENT_USER,
             "serverPid": os.getpid(),
             "protectedPids": sorted(PROTECTED_PIDS),
+            "footprintSource": "top MEM",
         },
     }
 
@@ -277,8 +310,13 @@ def summarize_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     overview = snapshot["overview"]
     memory = overview["memory"]
     swap = overview["swap"]
+    processes_by_footprint = sorted(
+        snapshot["processes"],
+        key=lambda item: (item["footprintBytes"], item["rssBytes"]),
+        reverse=True,
+    )
     top_processes = []
-    for process in snapshot["processes"][:12]:
+    for process in processes_by_footprint[:12]:
         top_processes.append(
             {
                 "appName": process["appName"],
@@ -286,13 +324,20 @@ def summarize_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "cpuPercent": process["cpuPercent"],
                 "rssBytes": process["rssBytes"],
                 "rssHuman": human_bytes(process["rssBytes"]),
+                "footprintBytes": process["footprintBytes"],
+                "footprintHuman": human_bytes(process["footprintBytes"]),
                 "command": process["commandShort"],
                 "killable": process["killable"],
             }
         )
 
+    app_groups_by_footprint = sorted(
+        snapshot["appGroups"],
+        key=lambda item: (item["footprintBytes"], item["rssBytes"]),
+        reverse=True,
+    )
     top_apps = []
-    for group in snapshot["appGroups"][:8]:
+    for group in app_groups_by_footprint[:8]:
         top_apps.append(
             {
                 "appName": group["appName"],
@@ -301,7 +346,10 @@ def summarize_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "cpuPercent": group["cpuPercent"],
                 "rssBytes": group["rssBytes"],
                 "rssHuman": human_bytes(group["rssBytes"]),
+                "footprintBytes": group["footprintBytes"],
+                "footprintHuman": human_bytes(group["footprintBytes"]),
                 "memoryPercent": group["memoryPercent"],
+                "footprintPercent": group["footprintPercent"],
             }
         )
 
@@ -590,7 +638,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if send_body:
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     def respond_json(self, status: HTTPStatus, payload: dict[str, Any], send_body: bool = True) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -600,7 +651,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if send_body:
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     def log_message(self, format: str, *args: Any) -> None:
         sys.stderr.write("%s - - [%s] %s\n" % (self.address_string(), self.log_date_time_string(), format % args))
